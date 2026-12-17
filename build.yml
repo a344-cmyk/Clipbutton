@@ -1,0 +1,158 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write project files
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } }
+          }
+          include ':app'
+          EOF
+          mkdir -p .
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.ahmed.clipbutton'
+              compileSdk 34
+              defaultConfig { applicationId 'com.ahmed.clipbutton'; minSdk 33; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="ClipButton">
+              <meta-data android:name="xposedmodule" android:value="true"/>
+              <meta-data android:name="xposeddescription" android:value="Clipboard button instead of the globe button"/>
+              <meta-data android:name="xposedminversion" android:value="82"/>
+              <meta-data android:name="xposedscope" android:value="com.google.android.inputmethod.latin"/>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/xposed_init <<'EOF'
+          com.ahmed.clipbutton.Main
+          EOF
+          mkdir -p app/src/main/java/com/ahmed/clipbutton
+          cat > app/src/main/java/com/ahmed/clipbutton/Main.java <<'EOF'
+          package com.ahmed.clipbutton;
+
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.BitmapDrawable;
+          import android.inputmethodservice.InputMethodService;
+          import android.view.*;
+          import android.view.inputmethod.InputConnection;
+          import android.widget.*;
+          import org.json.JSONArray;
+          import de.robv.android.xposed.*;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+          public class Main implements IXposedHookLoadPackage {
+              private static InputMethodService ime;
+
+              public void handleLoadPackage(LoadPackageParam lp) {
+                  if (!lp.packageName.equals("com.google.android.inputmethod.latin")) return;
+
+                  XposedHelpers.findAndHookMethod(InputMethodService.class, "onCreate", new XC_MethodHook() {
+                      protected void afterHookedMethod(MethodHookParam p) {
+                          ime = (InputMethodService) p.thisObject;
+                          final ClipboardManager cm = ime.getSystemService(ClipboardManager.class);
+                          cm.addPrimaryClipChangedListener(() -> save(cm.getPrimaryClip()));
+                      }
+                  });
+
+                  try {
+                      XposedHelpers.findAndHookMethod("android.inputmethodservice.navigationbar.NavigationBarView",
+                          lp.classLoader, "updateNavButtonIcons", new XC_MethodHook() {
+                              protected void afterHookedMethod(MethodHookParam p) { replace((View) p.thisObject); }
+                          });
+                  } catch (Throwable t) {
+                      XposedBridge.log("ClipButton: " + t);
+                  }
+              }
+
+              private static void replace(View bar) {
+                  int id = bar.getResources().getIdentifier("input_method_nav_ime_switcher", "id", "android");
+                  View v = bar.findViewById(id);
+                  if (!(v instanceof ImageView)) { XposedBridge.log("ClipButton: button not found"); return; }
+                  ImageView button = (ImageView) v;
+                  int size = 96;
+                  Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                  Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  paint.setTextSize(64);
+                  paint.setTextAlign(Paint.Align.CENTER);
+                  new Canvas(bmp).drawText("\uD83D\uDCCB", size / 2f, 72, paint);
+                  button.setImageDrawable(new BitmapDrawable(bar.getResources(), bmp));
+                  button.setOnClickListener(Main::show);
+                  button.setOnLongClickListener(x -> {
+                      prefs().edit().clear().apply();
+                      Toast.makeText(ime, "تم مسح الحافظة", Toast.LENGTH_SHORT).show();
+                      return true;
+                  });
+              }
+
+              private static SharedPreferences prefs() {
+                  return ime.getSharedPreferences("clipbutton", Context.MODE_PRIVATE);
+              }
+
+              private static JSONArray load() {
+                  try { return new JSONArray(prefs().getString("items", "[]")); }
+                  catch (Exception e) { return new JSONArray(); }
+              }
+
+              private static void save(ClipData clip) {
+                  if (clip == null || clip.getItemCount() == 0) return;
+                  if (clip.getDescription().getExtras() != null
+                          && clip.getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE")) return;
+                  CharSequence text = clip.getItemAt(0).getText();
+                  if (text == null || text.length() == 0) return;
+                  JSONArray old = load(), fresh = new JSONArray();
+                  fresh.put(text.toString());
+                  for (int i = 0; i < old.length() && fresh.length() < 15; i++) {
+                      String s = old.optString(i);
+                      if (!s.equals(text.toString())) fresh.put(s);
+                  }
+                  prefs().edit().putString("items", fresh.toString()).apply();
+              }
+
+              private static void show(View anchor) {
+                  if (ime == null) return;
+                  final JSONArray items = load();
+                  if (items.length() == 0) {
+                      Toast.makeText(ime, "الحافظة فارغة", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  PopupMenu menu = new PopupMenu(new ContextThemeWrapper(ime, android.R.style.Theme_DeviceDefault), anchor);
+                  for (int i = 0; i < items.length(); i++) {
+                      String s = items.optString(i).replace('\n', ' ');
+                      menu.getMenu().add(0, i, i, s.length() > 40 ? s.substring(0, 40) + "…" : s);
+                  }
+                  menu.setOnMenuItemClickListener(m -> {
+                      InputConnection ic = ime.getCurrentInputConnection();
+                      if (ic != null) ic.commitText(items.optString(m.getItemId()), 1);
+                      return true;
+                  });
+                  menu.show();
+              }
+          }
+          EOF
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClipButton
+          path: app/build/outputs/apk/debug/app-debug.apk
